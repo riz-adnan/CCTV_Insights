@@ -36,6 +36,28 @@ class FakeCollection:
         self.documents.append(document)
         return SimpleNamespace(inserted_id=document.get("_id"))
 
+    async def update_one(self, query, update, upsert=False):
+        for document in self.documents:
+            if all(document.get(key) == value for key, value in query.items()):
+                document.update(update.get("$set", {}))
+                return SimpleNamespace(matched_count=1, modified_count=1, upserted_id=None)
+
+        if not upsert:
+            return SimpleNamespace(matched_count=0, modified_count=0, upserted_id=None)
+
+        document = dict(query)
+        document.update(update.get("$setOnInsert", {}))
+        document.update(update.get("$set", {}))
+        self.documents.append(document)
+        return SimpleNamespace(matched_count=0, modified_count=0, upserted_id=document.get("_id"))
+
+    async def find_one(self, query):
+        for document in self.documents:
+            if all(document.get(key) == value for key, value in query.items()):
+                return document
+
+        return None
+
     def find(self, query):
         def matches(document):
             return all(document.get(key) == value for key, value in query.items())
@@ -49,6 +71,7 @@ class FakeMongo:
         self.pos_transactions = FakeCollection(
             unique_key=lambda document: (document["store_id"], document["transaction_id"])
         )
+        self.zones = FakeCollection(unique_key=lambda document: (document["store_id"], document["zone_id"]))
 
 
 def make_client():
@@ -197,3 +220,58 @@ def test_health_endpoint():
     assert body["database"]["mongodb"]["connected"] is True
     assert body["last_event_timestamp"]["store-1"] is not None
     assert body["warnings"][0]["type"] == "STALE_FEED"
+
+
+def zone_record(zone_id="ZONE_001", **overrides):
+    payload = {
+        "zone_id": zone_id,
+        "store_id": "store-1",
+        "camera_id": "rest_all_cam_1",
+        "snapshot_url": "/zone-snapshots/store-1/ZONE_001.jpg",
+        "ai_name": "Lakme Counter",
+        "ai_category": "Beauty & Cosmetics",
+        "ai_confidence": 0.91,
+        "ai_reasoning": "Brand signage and cosmetic display racks detected.",
+        "final_name": None,
+        "final_category": None,
+        "status": "PENDING_REVIEW",
+        "created_at": "2026-06-02T10:00:00+00:00",
+        "updated_at": "2026-06-02T10:00:00+00:00",
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_zone_review_and_accept_workflow():
+    client, mongo = make_client()
+    response = client.post("/zones/ingest", json={"zones": [zone_record()]})
+
+    assert response.status_code == 200
+    assert response.json()["upserted"] == 1
+
+    review = client.get("/stores/store-1/zones/review")
+    assert review.status_code == 200
+    assert review.json()[0]["effective_name"] == "Lakme Counter"
+
+    confirmed = client.post(
+        "/stores/store-1/zones/confirm",
+        json=[{"zone_id": "ZONE_001", "final_name": "Lakme Counter", "final_category": "Beauty & Cosmetics"}],
+    )
+
+    assert confirmed.status_code == 200
+    assert confirmed.json()[0]["status"] == "APPROVED"
+    assert mongo.zones.documents[0]["final_name"] == "Lakme Counter"
+
+
+def test_zone_confirm_override_sets_overridden_status():
+    client, _ = make_client()
+    client.post("/zones/ingest", json={"zones": [zone_record()]})
+
+    response = client.post(
+        "/stores/store-1/zones/confirm",
+        json=[{"zone_id": "ZONE_001", "final_name": "Cosmetics Wall", "final_category": "Cosmetics"}],
+    )
+
+    assert response.status_code == 200
+    assert response.json()[0]["status"] == "OVERRIDDEN"
+    assert response.json()[0]["effective_name"] == "Cosmetics Wall"

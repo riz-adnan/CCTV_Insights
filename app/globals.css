@@ -48,12 +48,15 @@ button:disabled {
 .page-shell {
   align-items: center;
   display: flex;
+  flex-direction: column;
+  gap: 24px;
   justify-content: center;
   min-height: 100vh;
   padding: 40px 18px;
 }
 
-.upload-panel {
+.upload-panel,
+.zone-review-panel {
   background: color-mix(in srgb, var(--panel), white 42%);
   border: 1px solid rgba(23, 33, 27, 0.08);
   border-radius: 8px;
@@ -63,6 +66,10 @@ button:disabled {
   max-width: 980px;
   padding: clamp(22px, 4vw, 34px);
   width: min(100%, 980px);
+}
+
+.zone-review-panel {
+  box-shadow: 0 14px 42px rgba(23, 33, 27, 0.08);
 }
 
 .panel-header {
@@ -92,6 +99,13 @@ button:disabled {
 
 h1 {
   font-size: clamp(2rem, 5vw, 3.35rem);
+  letter-spacing: 0;
+  line-height: 1;
+  margin: 0;
+}
+
+h2 {
+  font-size: clamp(1.55rem, 3vw, 2.15rem);
   letter-spacing: 0;
   line-height: 1;
   margin: 0;
@@ -205,7 +219,8 @@ h1 {
 }
 
 .camera-field,
-.date-field {
+.date-field,
+.pos-field {
   background: #ffffff;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -220,13 +235,15 @@ h1 {
     transform 180ms ease;
 }
 
-.camera-field:hover {
+.camera-field:hover,
+.pos-field:hover {
   border-color: rgba(15, 118, 110, 0.45);
   box-shadow: 0 12px 28px rgba(23, 33, 27, 0.08);
   transform: translateY(-1px);
 }
 
-.camera-field input[type="file"] {
+.camera-field input[type="file"],
+.pos-field input[type="file"] {
   height: 1px;
   opacity: 0;
   position: absolute;
@@ -254,6 +271,11 @@ h1 {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.14);
   outline: none;
+}
+
+.pos-field {
+  grid-column: 1 / -1;
+  min-height: 128px;
 }
 
 .field-label {
@@ -601,6 +623,172 @@ h1 {
   width: 100%;
 }
 
+.zone-grid {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.zone-card {
+  background: #ffffff;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  display: grid;
+  overflow: hidden;
+}
+
+.zone-card img {
+  aspect-ratio: 16 / 9;
+  background: #ece8dc;
+  object-fit: cover;
+  width: 100%;
+}
+
+.zone-card-body {
+  display: grid;
+  gap: 14px;
+  padding: 16px;
+}
+
+.zone-card-heading {
+  align-items: center;
+  display: flex;
+  gap: 10px;
+  justify-content: space-between;
+}
+
+.zone-card-heading strong {
+  overflow-wrap: anywhere;
+}
+
+.zone-status {
+  background: #eef4f1;
+  border: 1px solid #d7e5df;
+  border-radius: 999px;
+  color: var(--muted);
+  flex: 0 0 auto;
+  font-size: 0.75rem;
+  font-weight: 800;
+  padding: 5px 8px;
+  text-transform: capitalize;
+}
+
+.zone-status.approved {
+  background: #ecfdf3;
+  border-color: #bbebcf;
+  color: var(--success);
+}
+
+.zone-status.auto-approved {
+  background: #eef4f1;
+  border-color: #cbded7;
+  color: var(--accent);
+}
+
+.zone-status.overridden {
+  background: #fff7e8;
+  border-color: #eadbbf;
+  color: #6e4f14;
+}
+
+.zone-ai {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 0;
+}
+
+.zone-ai div {
+  background: #f8f6ef;
+  border: 1px solid #e3dccf;
+  border-radius: 8px;
+  min-width: 0;
+  padding: 10px;
+}
+
+.zone-ai dt {
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 800;
+  margin-bottom: 5px;
+}
+
+.zone-ai dd {
+  font-size: 0.9rem;
+  font-weight: 800;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.zone-reasoning,
+.zone-message {
+  color: var(--muted);
+  font-size: 0.92rem;
+  line-height: 1.45;
+  margin: 0;
+}
+
+.zone-edit-grid {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: 1fr 1fr;
+}
+
+.zone-edit-grid label {
+  display: grid;
+  gap: 7px;
+}
+
+.zone-edit-grid span {
+  font-size: 0.82rem;
+  font-weight: 800;
+}
+
+.zone-edit-grid input {
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--ink);
+  min-height: 42px;
+  padding: 9px 10px;
+  width: 100%;
+}
+
+.zone-edit-grid input:disabled {
+  background: #f8f6ef;
+  color: var(--muted);
+}
+
+.zone-actions {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+}
+
+.zone-empty {
+  align-items: center;
+  background: #f8f6ef;
+  border: 1px dashed #d6cdbf;
+  border-radius: 8px;
+  color: var(--muted);
+  display: grid;
+  gap: 8px;
+  justify-items: center;
+  min-height: 180px;
+  padding: 24px;
+  text-align: center;
+}
+
+.zone-empty svg {
+  color: var(--accent);
+  height: 34px;
+  width: 34px;
+}
+
+.zone-empty strong {
+  color: var(--ink);
+}
+
 @keyframes spin {
   to {
     transform: rotate(360deg);
@@ -609,6 +797,12 @@ h1 {
 
 @media (max-width: 860px) {
   .upload-form-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .zone-grid,
+  .zone-ai,
+  .zone-edit-grid {
     grid-template-columns: 1fr;
   }
 

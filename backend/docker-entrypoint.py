@@ -53,11 +53,11 @@ def wait_for_http(name: str, url: str) -> None:
     raise TimeoutError(f"Timed out waiting for {name} at {url}")
 
 
-def mongo_host_port(uri: str) -> tuple[str, int]:
+def mongo_host_port(uri: str) -> tuple[str, int] | None:
     parsed = urlparse(uri)
 
     if parsed.scheme == "mongodb+srv":
-        return parsed.hostname or "", 27017
+        return None
 
     if not parsed.hostname:
         raise ValueError(f"Invalid MongoDB URI: {uri}")
@@ -66,8 +66,12 @@ def mongo_host_port(uri: str) -> tuple[str, int]:
 
 
 def main() -> None:
-    mongo_host, mongo_port = mongo_host_port(os.getenv("MONGODB_URI", "mongodb://mongodb:27017"))
-    wait_for_tcp("MongoDB", mongo_host, mongo_port)
+    mongo_target = mongo_host_port(os.getenv("MONGODB_URI", "mongodb://mongodb:27017"))
+
+    if mongo_target is not None:
+        mongo_host, mongo_port = mongo_target
+        wait_for_tcp("MongoDB", mongo_host, mongo_port)
+
     wait_for_http("Qdrant", os.getenv("QDRANT_URL", "http://qdrant:6333"))
 
     os.execvp(sys.argv[1], sys.argv[1:])

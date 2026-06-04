@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 import csv
+import logging
 from datetime import date, datetime, timezone
 from io import StringIO
 from pathlib import Path
@@ -8,8 +9,9 @@ from uuid import uuid4
 
 from bson import ObjectId
 from bson.errors import InvalidId
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from pymongo.errors import DuplicateKeyError
 
@@ -34,11 +36,19 @@ from app.models import (
     StorePublic,
     UploadResponse,
     UploadedVideo,
+    ZoneConfirmation,
+    ZoneIngestResponse,
+    ZoneRecord,
+    ZoneReviewItem,
 )
 from app.security import hash_password, verify_password
+from app.services.pos_importer import POSImportError, parse_pos_file, save_transactions
+from app.video_pipeline import process_upload
 
 UPLOAD_DIR = Path(__file__).resolve().parent.parent / "uploads"
+ZONE_SNAPSHOT_DIR = UPLOAD_DIR / "zones"
 MAX_FILE_SIZE = 250 * 1024 * 1024
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -54,6 +64,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="CCTV Upload API", version="0.1.0", lifespan=lifespan)
+ZONE_SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/zone-snapshots", StaticFiles(directory=ZONE_SNAPSHOT_DIR), name="zone-snapshots")
 
 app.add_middleware(
     CORSMiddleware,
@@ -70,6 +82,10 @@ async def fetch_store_events(databases: DatabaseClients, store_id: str) -> list[
 
 async def fetch_store_transactions(databases: DatabaseClients, store_id: str) -> list[dict[str, Any]]:
     return await databases.mongo_db.pos_transactions.find({"store_id": store_id}).to_list(length=None)
+
+
+async def fetch_store_zones(databases: DatabaseClients, store_id: str) -> list[dict[str, Any]]:
+    return await databases.mongo_db.zones.find({"store_id": store_id}).to_list(length=None)
 
 
 def validation_errors(exc: ValidationError) -> list[dict[str, Any]]:
@@ -194,6 +210,121 @@ async def ingest_events(request: Request) -> EventIngestResponse:
     return EventIngestResponse(inserted=inserted, duplicates=duplicates, failed=failed, errors=errors)
 
 
+@app.post("/zones/ingest", response_model=ZoneIngestResponse)
+async def ingest_zones(request: Request) -> ZoneIngestResponse:
+    databases = get_databases(request)
+    upserted = 0
+    failed = 0
+    errors: list[dict[str, Any]] = []
+
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        return ZoneIngestResponse(upserted=0, failed=1, errors=[{"index": None, "error": f"Invalid JSON payload: {exc}"}])
+
+    zones_payload = payload.get("zones") if isinstance(payload, dict) else payload
+    if not isinstance(zones_payload, list):
+        return ZoneIngestResponse(upserted=0, failed=1, errors=[{"index": None, "error": "Payload must contain a zones list."}])
+
+    for index, raw_zone in enumerate(zones_payload):
+        try:
+            zone = ZoneRecord.model_validate(raw_zone)
+        except ValidationError as exc:
+            failed += 1
+            errors.append({"index": index, "zone_id": raw_zone.get("zone_id") if isinstance(raw_zone, dict) else None, "error": validation_errors(exc)})
+            continue
+
+        document = zone.to_mongo()
+        try:
+            await databases.mongo_db.zones.update_one(
+                {"store_id": zone.store_id, "zone_id": zone.zone_id},
+                {
+                    "$set": {
+                        "camera_id": document.get("camera_id"),
+                        "snapshot_url": document["snapshot_url"],
+                        "ai_name": document["ai_name"],
+                        "ai_category": document["ai_category"],
+                        "ai_confidence": document["ai_confidence"],
+                        "ai_reasoning": document.get("ai_reasoning"),
+                        "updated_at": document["updated_at"],
+                    },
+                    "$setOnInsert": {
+                        "zone_id": document["zone_id"],
+                        "store_id": document["store_id"],
+                        "final_name": None,
+                        "final_category": None,
+                        "status": document["status"],
+                        "created_at": document["created_at"],
+                    },
+                },
+                upsert=True,
+            )
+            upserted += 1
+        except Exception as exc:
+            failed += 1
+            errors.append({"index": index, "zone_id": zone.zone_id, "error": str(exc)})
+
+    return ZoneIngestResponse(upserted=upserted, failed=failed, errors=errors)
+
+
+def zone_review_item(zone: dict[str, Any]) -> ZoneReviewItem:
+    effective_name = zone.get("final_name") or zone.get("ai_name")
+    effective_category = zone.get("final_category") or zone.get("ai_category")
+    return ZoneReviewItem(
+        zone_id=zone["zone_id"],
+        snapshot_url=zone["snapshot_url"],
+        ai_name=zone["ai_name"],
+        ai_category=zone["ai_category"],
+        ai_confidence=zone["ai_confidence"],
+        ai_reasoning=zone.get("ai_reasoning"),
+        final_name=zone.get("final_name"),
+        final_category=zone.get("final_category"),
+        status=zone.get("status", "PENDING_REVIEW"),
+        effective_name=effective_name,
+        effective_category=effective_category,
+    )
+
+
+@app.get("/stores/{store_id}/zones/review", response_model=list[ZoneReviewItem])
+async def review_store_zones(store_id: str, request: Request) -> list[ZoneReviewItem]:
+    databases = get_databases(request)
+    zones = await fetch_store_zones(databases, store_id)
+    zones.sort(key=lambda zone: (zone.get("camera_id") or "", zone.get("zone_id") or ""))
+    return [zone_review_item(zone) for zone in zones]
+
+
+@app.post("/stores/{store_id}/zones/confirm", response_model=list[ZoneReviewItem])
+async def confirm_store_zones(store_id: str, confirmations: list[ZoneConfirmation], request: Request) -> list[ZoneReviewItem]:
+    databases = get_databases(request)
+    now = datetime.now(timezone.utc)
+
+    for confirmation in confirmations:
+        zone = await databases.mongo_db.zones.find_one({"store_id": store_id, "zone_id": confirmation.zone_id})
+        if not zone:
+            raise HTTPException(status_code=404, detail=f"Zone {confirmation.zone_id} was not found.")
+
+        status = (
+            "APPROVED"
+            if confirmation.final_name == zone.get("ai_name") and confirmation.final_category == zone.get("ai_category")
+            else "OVERRIDDEN"
+        )
+        await databases.mongo_db.zones.update_one(
+            {"store_id": store_id, "zone_id": confirmation.zone_id},
+            {
+                "$set": {
+                    "final_name": confirmation.final_name,
+                    "final_category": confirmation.final_category,
+                    "status": status,
+                    "updated_at": now,
+                }
+            },
+        )
+
+    zones = await fetch_store_zones(databases, store_id)
+    zones.sort(key=lambda zone: (zone.get("camera_id") or "", zone.get("zone_id") or ""))
+    return [zone_review_item(zone) for zone in zones]
+
+
 def parse_timestamp(value: str) -> datetime:
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
 
@@ -269,7 +400,8 @@ async def get_store_funnel(store_id: str, request: Request) -> FunnelResponse:
 async def get_store_heatmap(store_id: str, request: Request) -> list[HeatmapZone]:
     databases = get_databases(request)
     events = await fetch_store_events(databases, store_id)
-    return [HeatmapZone(**zone) for zone in heatmap_for_store(events)]
+    zones = await fetch_store_zones(databases, store_id)
+    return [HeatmapZone(**zone) for zone in heatmap_for_store(events, zones)]
 
 
 @app.get("/stores/{store_id}/anomalies", response_model=list[Anomaly])
@@ -358,14 +490,84 @@ async def save_camera_file(
     )
 
 
+async def save_upload_file(
+    *,
+    prefix: str,
+    file: UploadFile,
+    destination_dir: Path,
+) -> Path:
+    if not file.filename:
+        raise HTTPException(status_code=400, detail=f"{prefix} file name is required.")
+
+    safe_name = Path(file.filename).name
+    stored_name = f"{prefix}_{uuid4().hex}_{safe_name}"
+    destination = destination_dir / stored_name
+    total_size = 0
+
+    try:
+        with destination.open("wb") as output:
+            while chunk := await file.read(1024 * 1024):
+                total_size += len(chunk)
+
+                if total_size > MAX_FILE_SIZE:
+                    output.close()
+                    destination.unlink(missing_ok=True)
+                    raise HTTPException(status_code=413, detail=f"{prefix} file is larger than 250 MB.")
+
+                output.write(chunk)
+    finally:
+        await file.close()
+
+    return destination
+
+
+async def import_optional_pos_file(
+    *,
+    databases: DatabaseClients,
+    pos_file: UploadFile | None,
+    destination_dir: Path,
+    store_id: str,
+) -> tuple[bool, int, list[str], str | None]:
+    if pos_file is None or not pos_file.filename:
+        return False, 0, [], None
+
+    warnings: list[str] = []
+    pos_path = await save_upload_file(prefix="pos", file=pos_file, destination_dir=destination_dir)
+
+    try:
+        transactions = parse_pos_file(pos_path, store_id)
+        result = await save_transactions(databases.mongo_db.pos_transactions, transactions)
+        if result["failed"]:
+            warnings.append(f"{result['failed']} POS transactions could not be saved.")
+        return True, result["inserted"], warnings, pos_path.name
+    except POSImportError as exc:
+        return True, 0, [f"POS file uploaded but could not be parsed because {exc}"], pos_path.name
+    except Exception as exc:
+        logger.exception("POS import failed for %s", pos_path)
+        return True, 0, [f"POS file uploaded but could not be parsed because {exc}"], pos_path.name
+
+
+def process_upload_background(upload_dir: Path, store_id: str, api_url: str) -> None:
+    try:
+        logger.info("Starting CCTV video pipeline for %s", upload_dir)
+        process_upload(upload_dir, store_id, api_url)
+    except Exception:
+        logger.exception("CCTV video pipeline failed for %s", upload_dir)
+
+
 @app.post("/upload", response_model=UploadResponse)
 async def upload_store_videos(
     request: Request,
+    background_tasks: BackgroundTasks,
     store_id: str = Form(...),
     upload_date: date = Form(...),
-    entry_cam: UploadFile = File(...),
-    billing_cam: UploadFile = File(...),
-    rest_all_cam: list[UploadFile] = File(...),
+    entry_cam: UploadFile | None = File(default=None),
+    billing_cam: UploadFile | None = File(default=None),
+    rest_all_cam: list[UploadFile] | None = File(default=None),
+    entry_video: UploadFile | None = File(default=None),
+    billing_video: UploadFile | None = File(default=None),
+    other_videos: list[UploadFile] | None = File(default=None),
+    pos_file: UploadFile | None = File(default=None),
 ) -> UploadResponse:
     databases = get_databases(request)
 
@@ -384,18 +586,34 @@ async def upload_store_videos(
     destination_dir = UPLOAD_DIR / store_id / upload_date_text / str(upload_id)
     destination_dir.mkdir(parents=True, exist_ok=True)
 
-    if not rest_all_cam:
+    entry_upload = entry_cam or entry_video
+    billing_upload = billing_cam or billing_video
+    rest_uploads = rest_all_cam or other_videos or []
+
+    if entry_upload is None:
+        raise HTTPException(status_code=400, detail="Entry camera video is required.")
+
+    if billing_upload is None:
+        raise HTTPException(status_code=400, detail="Billing camera video is required.")
+
+    if not rest_uploads:
         raise HTTPException(status_code=400, detail="At least one rest all cam video is required.")
 
     videos = [
-        await save_camera_file(camera="entry_cam", file=entry_cam, destination_dir=destination_dir),
-        await save_camera_file(camera="billing_cam", file=billing_cam, destination_dir=destination_dir),
+        await save_camera_file(camera="entry_cam", file=entry_upload, destination_dir=destination_dir),
+        await save_camera_file(camera="billing_cam", file=billing_upload, destination_dir=destination_dir),
     ]
     videos.extend(
         [
             await save_camera_file(camera="rest_all_cam", file=file, destination_dir=destination_dir)
-            for file in rest_all_cam
+            for file in rest_uploads
         ]
+    )
+    pos_file_uploaded, transactions_loaded, warnings, stored_pos_file = await import_optional_pos_file(
+        databases=databases,
+        pos_file=pos_file,
+        destination_dir=destination_dir,
+        store_id=store_id,
     )
 
     upload_doc = {
@@ -404,6 +622,7 @@ async def upload_store_videos(
         "store_name": store["store_name"],
         "upload_date": upload_date_text,
         "videos": [video.model_dump() for video in videos],
+        "pos_file": stored_pos_file,
         "created_at": datetime.now(timezone.utc),
     }
 
@@ -416,10 +635,26 @@ async def upload_store_videos(
         },
     )
 
+    api_url = str(request.base_url).rstrip("/")
+    background_tasks.add_task(process_upload_background, destination_dir, store_id, api_url)
+
+    response_status = "success_with_warnings" if warnings else "success"
+    if pos_file_uploaded and not warnings:
+        message = "Videos uploaded and POS transactions loaded successfully"
+    elif pos_file_uploaded:
+        message = "Videos uploaded successfully with POS import warnings."
+    else:
+        message = "Videos uploaded successfully. No POS file provided."
+
     return UploadResponse(
         upload_id=str(upload_id),
         store_id=store_id,
         upload_date=upload_date_text,
         videos=videos,
-        message="Videos uploaded successfully.",
+        status=response_status,
+        videos_uploaded=len(videos),
+        pos_file_uploaded=pos_file_uploaded,
+        transactions_loaded=transactions_loaded,
+        warnings=warnings,
+        message=message,
     )

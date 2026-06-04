@@ -4,7 +4,10 @@ import { ChangeEvent, FormEvent, useEffect, useMemo, useState } from "react";
 import {
   CalendarDays,
   Camera,
+  Check,
   CheckCircle2,
+  CheckSquare,
+  Edit3,
   FileVideo,
   Lock,
   Loader2,
@@ -35,6 +38,22 @@ type CameraFiles = {
   entry_cam: File | null;
   billing_cam: File | null;
   rest_all_cam: File[];
+};
+
+type ZoneStatus = "PENDING_REVIEW" | "APPROVED" | "OVERRIDDEN" | "AUTO_APPROVED";
+
+type ZoneReviewItem = {
+  zone_id: string;
+  snapshot_url: string;
+  ai_name: string;
+  ai_category: string;
+  ai_confidence: number;
+  ai_reasoning?: string | null;
+  final_name?: string | null;
+  final_category?: string | null;
+  status: ZoneStatus;
+  effective_name: string;
+  effective_category: string;
 };
 
 const MAX_SIZE_MB = 250;
@@ -70,6 +89,7 @@ function emptyCameraFiles(): CameraFiles {
 
 export default function Home() {
   const [cameraFiles, setCameraFiles] = useState<CameraFiles>(emptyCameraFiles);
+  const [posFile, setPosFile] = useState<File | null>(null);
   const [uploadDate, setUploadDate] = useState(todayAsInputValue);
   const [status, setStatus] = useState<UploadState>("idle");
   const [progress, setProgress] = useState(0);
@@ -80,11 +100,16 @@ export default function Home() {
   const [password, setPassword] = useState("");
   const [authMessage, setAuthMessage] = useState("");
   const [isAuthLoading, setIsAuthLoading] = useState(false);
+  const [zones, setZones] = useState<ZoneReviewItem[]>([]);
+  const [zoneDrafts, setZoneDrafts] = useState<Record<string, { final_name: string; final_category: string }>>({});
+  const [editingZones, setEditingZones] = useState<Record<string, boolean>>({});
+  const [zoneMessage, setZoneMessage] = useState("");
+  const [isZoneLoading, setIsZoneLoading] = useState(false);
 
   const requiresAuth = !storeSession;
   const selectedFiles = useMemo(
-    () => [cameraFiles.entry_cam, cameraFiles.billing_cam, ...cameraFiles.rest_all_cam].filter(Boolean) as File[],
-    [cameraFiles],
+    () => [cameraFiles.entry_cam, cameraFiles.billing_cam, ...cameraFiles.rest_all_cam, posFile].filter(Boolean) as File[],
+    [cameraFiles, posFile],
   );
   const isReady = Boolean(cameraFiles.entry_cam && cameraFiles.billing_cam && cameraFiles.rest_all_cam.length && uploadDate);
 
@@ -99,6 +124,46 @@ export default function Home() {
       window.localStorage.removeItem(SESSION_STORAGE_KEY);
     }
   }, []);
+
+  useEffect(() => {
+    if (!storeSession) return;
+
+    let cancelled = false;
+
+    const loadZones = async () => {
+      try {
+        const response = await fetch(`${API_BASE_URL}/stores/${storeSession.id}/zones/review`);
+        if (!response.ok) return;
+
+        const data = (await response.json()) as ZoneReviewItem[];
+        if (cancelled) return;
+
+        setZones(data);
+        setZoneDrafts((current) => {
+          const next = { ...current };
+          data.forEach((zone) => {
+            if (!next[zone.zone_id]) {
+              next[zone.zone_id] = {
+                final_name: zone.final_name ?? zone.ai_name,
+                final_category: zone.final_category ?? zone.ai_category,
+              };
+            }
+          });
+          return next;
+        });
+      } catch {
+        if (!cancelled) setZoneMessage("Zone review is waiting for the backend.");
+      }
+    };
+
+    loadZones();
+    const interval = window.setInterval(loadZones, status === "complete" ? 4000 : 12000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [storeSession, status]);
 
   useEffect(() => {
     if (isReady && status === "idle") {
@@ -141,6 +206,21 @@ export default function Home() {
     setMessage("Choose videos for each camera.");
   };
 
+  const onPosFileChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const selectedFile = event.target.files?.[0];
+
+    if (!selectedFile) return;
+
+    setPosFile(selectedFile);
+    setStatus(isReady ? "ready" : status);
+    setMessage(isReady ? "Ready to upload camera videos and optional POS file." : "POS file selected.");
+  };
+
+  const removePosFile = () => {
+    setPosFile(null);
+    setMessage(isReady ? "Ready to upload all camera videos." : "Choose videos for each camera.");
+  };
+
   const uploadVideos = async () => {
     if (!storeSession || !isReady || status === "uploading") return;
 
@@ -157,6 +237,7 @@ export default function Home() {
       const video = cameraFiles[field.key];
       if (video) formData.append(field.key, video);
     });
+    if (posFile) formData.append("pos_file", posFile);
 
     setStatus("uploading");
     setProgress(15);
@@ -178,7 +259,9 @@ export default function Home() {
 
       setStatus("complete");
       setProgress(100);
-      setMessage(data.message ?? "Videos uploaded successfully.");
+      const posSummary = data.transactions_loaded ? ` ${data.transactions_loaded} POS transactions loaded.` : "";
+      const warningSummary = data.warnings?.length ? ` ${data.warnings.join(" ")}` : "";
+      setMessage(`${data.message ?? "Videos uploaded successfully."}${posSummary}${warningSummary} Zone review will appear after processing.`);
     } catch {
       setStatus("error");
       setProgress(0);
@@ -188,6 +271,7 @@ export default function Home() {
 
   const resetUpload = () => {
     setCameraFiles(emptyCameraFiles());
+    setPosFile(null);
     setUploadDate(todayAsInputValue());
     setStatus("idle");
     setProgress(0);
@@ -236,6 +320,82 @@ export default function Home() {
     resetUpload();
     setAuthMode("login");
     setAuthMessage("");
+    setZones([]);
+    setZoneDrafts({});
+    setEditingZones({});
+    setZoneMessage("");
+  };
+
+  const zoneSnapshotSrc = (snapshotUrl: string) => {
+    if (snapshotUrl.startsWith("http")) return snapshotUrl;
+    return `${API_BASE_URL}${snapshotUrl}`;
+  };
+
+  const updateZoneDraft = (zoneId: string, field: "final_name" | "final_category", value: string) => {
+    setZoneDrafts((current) => ({
+      ...current,
+      [zoneId]: {
+        final_name: current[zoneId]?.final_name ?? "",
+        final_category: current[zoneId]?.final_category ?? "",
+        [field]: value,
+      },
+    }));
+  };
+
+  const confirmZones = async (zoneIds: string[]) => {
+    if (!storeSession || !zoneIds.length) return;
+
+    setIsZoneLoading(true);
+    setZoneMessage("");
+
+    try {
+      const payload = zoneIds.map((zoneId) => {
+        const zone = zones.find((item) => item.zone_id === zoneId);
+        const draft = zoneDrafts[zoneId];
+        return {
+          zone_id: zoneId,
+          final_name: draft?.final_name || zone?.ai_name || "Zone",
+          final_category: draft?.final_category || zone?.ai_category || "Uncategorized",
+        };
+      });
+
+      const response = await fetch(`${API_BASE_URL}/stores/${storeSession.id}/zones/confirm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await response.json();
+
+      if (!response.ok) {
+        setZoneMessage(data.detail ?? "Could not save zone review.");
+        return;
+      }
+
+      setZones(data as ZoneReviewItem[]);
+      setEditingZones((current) => {
+        const next = { ...current };
+        zoneIds.forEach((zoneId) => {
+          next[zoneId] = false;
+        });
+        return next;
+      });
+      setZoneMessage("Zone review saved.");
+    } catch {
+      setZoneMessage("Backend is not reachable. Try again after processing finishes.");
+    } finally {
+      setIsZoneLoading(false);
+    }
+  };
+
+  const approveAllZones = () => {
+    const pendingZoneIds = zones.filter((zone) => zone.status === "PENDING_REVIEW" || zone.status === "AUTO_APPROVED").map((zone) => zone.zone_id);
+    const aiDrafts = pendingZoneIds.reduce<Record<string, { final_name: string; final_category: string }>>((drafts, zoneId) => {
+      const zone = zones.find((item) => item.zone_id === zoneId);
+      if (zone) drafts[zoneId] = { final_name: zone.ai_name, final_category: zone.ai_category };
+      return drafts;
+    }, {});
+    setZoneDrafts((current) => ({ ...current, ...aiDrafts }));
+    confirmZones(pendingZoneIds);
   };
 
   return (
@@ -397,6 +557,31 @@ export default function Home() {
             </span>
             <input type="date" value={uploadDate} onChange={(event) => setUploadDate(event.target.value)} required />
           </label>
+
+          <label className="pos-field">
+            <span className="field-label">
+              <FileVideo aria-hidden />
+              POS Transactions File (Optional)
+            </span>
+            <input accept=".csv,.xlsx,.xls" type="file" onChange={onPosFileChange} />
+            <span className="field-file">
+              <FileVideo aria-hidden />
+              <span>{posFile ? posFile.name : "Select CSV or Excel file"}</span>
+            </span>
+            {posFile ? (
+              <button
+                className="remove-file"
+                type="button"
+                onClick={(event) => {
+                  event.preventDefault();
+                  removePosFile();
+                }}
+                aria-label="Remove POS transactions file"
+              >
+                <X aria-hidden />
+              </button>
+            ) : null}
+          </label>
         </div>
 
         <div className="file-row" aria-live="polite">
@@ -438,6 +623,107 @@ export default function Home() {
             Upload
           </button>
         </div>
+      </section>
+
+      <section className="zone-review-panel" aria-labelledby="zone-review-title">
+        <div className="panel-header">
+          <div>
+            <p className="eyebrow">Zone review</p>
+            <h2 id="zone-review-title">Review Store Zones</h2>
+          </div>
+          <button
+            className="primary-button"
+            type="button"
+            onClick={approveAllZones}
+            disabled={!zones.some((zone) => zone.status === "PENDING_REVIEW" || zone.status === "AUTO_APPROVED") || isZoneLoading}
+          >
+            {isZoneLoading ? <Loader2 className="spinning" aria-hidden /> : <CheckSquare aria-hidden />}
+            Approve all
+          </button>
+        </div>
+
+        {zones.length ? (
+          <div className="zone-grid">
+            {zones.map((zone) => {
+              const draft = zoneDrafts[zone.zone_id] ?? {
+                final_name: zone.final_name ?? zone.ai_name,
+                final_category: zone.final_category ?? zone.ai_category,
+              };
+              const isEditing = editingZones[zone.zone_id] ?? zone.status === "PENDING_REVIEW";
+
+              return (
+                <article className="zone-card" key={zone.zone_id}>
+                  <img src={zoneSnapshotSrc(zone.snapshot_url)} alt={`${zone.effective_name} zone snapshot`} />
+                  <div className="zone-card-body">
+                    <div className="zone-card-heading">
+                      <strong>{zone.zone_id}</strong>
+                      <span className={`zone-status ${zone.status.toLowerCase().replace("_", "-")}`}>{zone.status.replace("_", " ").toLowerCase()}</span>
+                    </div>
+
+                    <dl className="zone-ai">
+                      <div>
+                        <dt>AI Name</dt>
+                        <dd>{zone.ai_name}</dd>
+                      </div>
+                      <div>
+                        <dt>AI Category</dt>
+                        <dd>{zone.ai_category}</dd>
+                      </div>
+                      <div>
+                        <dt>Confidence</dt>
+                        <dd>{Math.round(zone.ai_confidence * 100)}%</dd>
+                      </div>
+                    </dl>
+
+                    {zone.ai_reasoning ? <p className="zone-reasoning">{zone.ai_reasoning}</p> : null}
+
+                    <div className="zone-edit-grid">
+                      <label>
+                        <span>Edit Name</span>
+                        <input
+                          disabled={!isEditing}
+                          value={draft.final_name}
+                          onChange={(event) => updateZoneDraft(zone.zone_id, "final_name", event.target.value)}
+                        />
+                      </label>
+                      <label>
+                        <span>Edit Category</span>
+                        <input
+                          disabled={!isEditing}
+                          value={draft.final_category}
+                          onChange={(event) => updateZoneDraft(zone.zone_id, "final_category", event.target.value)}
+                        />
+                      </label>
+                    </div>
+
+                    <div className="zone-actions">
+                      <button
+                        className="secondary-button"
+                        type="button"
+                        onClick={() => setEditingZones((current) => ({ ...current, [zone.zone_id]: true }))}
+                      >
+                        <Edit3 aria-hidden />
+                        Edit
+                      </button>
+                      <button className="primary-button" type="button" onClick={() => confirmZones([zone.zone_id])} disabled={isZoneLoading}>
+                        <Check aria-hidden />
+                        Approve
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="zone-empty">
+            <Camera aria-hidden />
+            <strong>No zones ready yet</strong>
+            <span>Upload processing can continue while zone suggestions are generated.</span>
+          </div>
+        )}
+
+        {zoneMessage ? <p className="zone-message">{zoneMessage}</p> : null}
       </section>
     </main>
   );

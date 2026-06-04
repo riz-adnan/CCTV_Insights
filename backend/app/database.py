@@ -65,6 +65,21 @@ class DatabaseClients:
                 unique=True,
                 name="unique_store_transaction",
             )
+            await self.mongo_db.pos_transactions.create_index(
+                [("transaction_id", ASCENDING)],
+                unique=True,
+                sparse=True,
+                name="unique_transaction_id",
+            )
+            await self.mongo_db.zones.create_index(
+                [("store_id", ASCENDING), ("zone_id", ASCENDING)],
+                unique=True,
+                name="unique_store_zone",
+            )
+            await self.mongo_db.zones.create_index(
+                [("store_id", ASCENDING), ("status", ASCENDING)],
+                name="store_zone_status",
+            )
             self.mongo_status = ServiceStatus(connected=True)
         except Exception as exc:
             self.mongo_status = ServiceStatus(connected=False, error=str(exc))

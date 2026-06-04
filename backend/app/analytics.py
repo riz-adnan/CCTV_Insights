@@ -132,8 +132,16 @@ def funnel_for_store(events: list[dict[str, Any]], transactions: list[dict[str, 
     }
 
 
-def heatmap_for_store(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def effective_zone_values(zone: dict[str, Any] | None) -> tuple[str | None, str | None]:
+    if not zone:
+        return None, None
+
+    return zone.get("final_name") or zone.get("ai_name"), zone.get("final_category") or zone.get("ai_category")
+
+
+def heatmap_for_store(events: list[dict[str, Any]], zones: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     events = non_staff_events(events)
+    zones_by_id = {zone["zone_id"]: zone for zone in zones or [] if zone.get("zone_id")}
     sessions = event_visitor_ids(events, {"ENTRY", "REENTRY", "ZONE_ENTER", "BILLING_QUEUE_JOIN"})
     zone_visitors: dict[str, set[str]] = defaultdict(set)
     zone_dwells: dict[str, list[int]] = defaultdict(list)
@@ -154,6 +162,7 @@ def heatmap_for_store(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     heatmap = []
 
     for zone_id in sorted(set(zone_visitors) | set(zone_dwells)):
+        zone_name, zone_category = effective_zone_values(zones_by_id.get(zone_id))
         visit_count = len(zone_visitors.get(zone_id, set()))
         dwell_values = zone_dwells.get(zone_id, [])
         avg_dwell = sum(dwell_values) / len(dwell_values) if dwell_values else 0.0
@@ -161,6 +170,8 @@ def heatmap_for_store(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         heatmap.append(
             {
                 "zone_id": zone_id,
+                "zone_name": zone_name,
+                "zone_category": zone_category,
                 "visit_count": visit_count,
                 "avg_dwell_ms": avg_dwell,
                 "normalized_score": normalized_score,
