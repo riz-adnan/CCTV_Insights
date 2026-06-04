@@ -203,6 +203,7 @@ def get_or_generate_layout(video_path: Path, camera_id: str) -> dict[str, Any]:
     try:
         image_path = extract_first_frame(video_path)
         response = call_vision_llm(image_path)
+        print("response: ", response)
         layout = parse_layout_response(response)
     except Exception as exc:
         logger.warning("Using fallback layout for %s: %s", video_path, exc)
@@ -286,7 +287,6 @@ def _call_gemini(image_path: Path, model_name: str) -> dict[str, Any]:
     with urlrequest.urlopen(req, timeout=60) as response:
         raw_response = response.read().decode("utf-8")
         print("\n========== GEMINI RAW RESPONSE ==========")
-        print(raw_response)
         print("=========================================\n")
         return json.loads(response.read().decode("utf-8"))
 
